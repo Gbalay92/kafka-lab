@@ -1,6 +1,6 @@
 # kafka-lab
 
-Local 3-node Kafka cluster (KRaft, no ZooKeeper) to experiment with Kafka fundamentals: partitioning, consumer groups, offsets, retention and compaction.
+Local 3-node Kafka cluster (KRaft, no ZooKeeper) to experiment with Kafka fundamentals: partitioning, consumer groups, offsets, retention, compaction and reliability.
 
 ## Stack
 
@@ -113,3 +113,46 @@ k kafka-topics.sh --bootstrap-server kafka-1:9092 --create --topic salas-estado 
 - **Expected:** only the last value per key survives.
 - **Observed:** 9 messages (`sala1` ×5, `sala2` ×3, `sala-9` ×1) → 3 left: offset 4 `sala1 ocupada`, offset 7 `sala2 mantenimiento`, offset 8 `sala-9 libre`. Original offsets kept, with gaps.
 - **Takeaway:** a compacted topic is a "current state per key" table (catalogs, configuration, caches rebuilt on startup), while retention keeps a time-limited history of events. Compaction runs in the background and never touches the active segment, so consumers must upsert and tolerate several values per key and missing offsets. A `null` value (tombstone) deletes a key.
+
+### 8. Reliability: `acks`, ISR and `min.insync.replicas`
+
+Brokers are stopped during this experiment, so clients run in a separate container on the Compose network instead of inside `kafka-1`:
+
+```bash
+kc() { docker run --rm -i --network kafka-lab_default apache/kafka:4.4.0 /opt/kafka/bin/"$@"; }
+BS=kafka-1:9092,kafka-2:9092,kafka-3:9092
+
+kc kafka-topics.sh --bootstrap-server $BS --create --topic fiable --partitions 1 \
+  --replication-factor 3 --config min.insync.replicas=2
+kc kafka-producer-perf-test.sh --topic fiable --num-records 6000 --record-size 100 --throughput 20 \
+  --producer-props bootstrap.servers=$BS acks=all request.timeout.ms=5000 delivery.timeout.ms=10000
+docker compose stop kafka-1          # then kafka-3; restart with docker compose start
+```
+
+`delivery.timeout.ms=10000` makes failures surface after 10 s instead of the default 2 minutes.
+
+| Step | Expected | Observed |
+|---|---|---|
+| Start, `acks=all` at 20 msg/s | Leader + ISR of 3 | Leader 1, ISR `1,2,3`, ~10 ms latency |
+| Stop the leader (`kafka-1`) | Short pause, an in-sync replica takes over, no loss | Leader 2, ISR `2,3`. Client logged `NOT_LEADER_OR_FOLLOWER`, refreshed metadata and retried by itself: one 589 ms max-latency spike, no error reached the application |
+| Stop a second broker (`kafka-3`) | ISR 1 < `min.insync.replicas` 2 → writes rejected, reads still work | ISR `2`, ELR `3` (controlled shutdown removed it from the ISR). New producer: broker answered `NOT_ENOUGH_REPLICAS`, client retried every second, after 10 s **`TimeoutException`** for all 100 records → `0 records sent`. Console consumer still read the topic |
+| Same, with `acks=1` | Writes accepted with a single copy | `100 records sent`, no errors |
+| Restart `kafka-1` and `kafka-3` | Followers catch up, ISR back to 3, nothing lost | ISR `1,2,3`, latest offset **6,100** = 6,000 (`acks=all`) + 0 (rejected) + 100 (`acks=1`) |
+
+- **Takeaways:**
+  - RF 3 + `min.insync.replicas=2` + `acks=all` survives one broker down with no loss and no downtime: only a latency spike.
+  - With too few in-sync replicas, `acks=all` fails loudly instead of storing data with one copy. The application sees a `TimeoutException`; the real cause (`NOT_ENOUGH_REPLICAS`) only shows up in the client logs.
+  - `min.insync.replicas` is only checked for `acks=all`. With `acks=1` the 100 messages lived on a single broker until the others came back: losing that disk would have lost data the producer had confirmed.
+  - Producer defaults are already safe (`acks=all`, `enable.idempotence=true`); the trap is the topic default `min.insync.replicas=1`, which turns `acks=all` into "leader only".
+  - Reads keep working while a leader is alive: `min.insync.replicas` only protects writes.
+  - In this lab every node is also a KRaft controller, so stopping 2 of 3 also loses the controller quorum. Brokers kept serving with the last known metadata; production clusters usually run dedicated controllers.
+
+**Delivery semantics (consumer side)** depend on when the offset is committed:
+
+| Semantics | Order | Crash in between |
+|---|---|---|
+| At-most-once | commit → process | message lost |
+| At-least-once | process → commit | message processed again |
+| Exactly-once | Kafka transactions + `isolation.level=read_committed` | only for read-process-write **within Kafka** |
+
+At-least-once with an idempotent consumer is the usual choice: upsert by a natural key for state, or a processed-`event_id` table written in the same transaction for side effects (payments, emails). Kafka transactions do not cover writes to an external database such as Postgres. Auto-commit (every 5 s) can commit messages that are not processed yet, so critical consumers commit manually.
