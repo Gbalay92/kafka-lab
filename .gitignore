@@ -1,1 +1,4 @@
 .idea
+client/target/
+client/.mvn/maven.config
+client/.mvn/settings.xml
